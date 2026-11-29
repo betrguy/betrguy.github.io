@@ -179,10 +179,12 @@
 
   <div id="cfg-pop" class="cfg-pop">
     <span class="sub">Override Server URL:</span>
-    <input id="backend-url-input" type="text" placeholder="Auto (localhost + tunnel)" style="min-width:290px;flex:1;max-width:460px;">
+    <input id="backend-url-input" type="text" placeholder="Auto (localhost + tunnel)" style="min-width:240px;flex:1;max-width:360px;">
+    <span class="sub">Access Token:</span>
+    <input id="access-token-input" type="password" placeholder="Bearer token" style="min-width:170px;max-width:240px;">
     <button type="button" id="save-backend-btn" class="btn-accent">Save &amp; Connect</button>
     <button type="button" id="reset-backend-btn">Use Auto Discovery</button>
-    <span class="sub">Leave blank for zero-setup auto-discovery.</span>
+    <span class="sub">Leave URL blank for zero-setup auto-discovery.</span>
   </div>
 
   <main class="frame-wrap">
@@ -197,10 +199,35 @@
 <script>
 (function () {
   var DEFAULT_LOCAL = "http://127.0.0.1:5090";
+  var TOKEN_KEY = "mc_access_token";
   var GH_LIVE_API = "https://api.github.com/repos/betrguy/betrguy.github.io/contents/snapshots/live_endpoint.json?ref=v4";
   var params = new URLSearchParams(window.location.search);
   if (params.get("backend")) {
     localStorage.setItem("mc_backend_url", params.get("backend").replace(/\/+$/, ""));
+  }
+
+  function getAccessToken() {
+    try { return (localStorage.getItem(TOKEN_KEY) || "").trim(); } catch (_) { return ""; }
+  }
+  function setAccessToken(t) {
+    var clean = String(t || "").trim();
+    try {
+      if (clean) localStorage.setItem(TOKEN_KEY, clean);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch (_) {}
+    if (tokenInput) tokenInput.value = clean;
+  }
+  function buildAuthHeaders(extra) {
+    var h = Object.assign({}, extra || {});
+    var tok = getAccessToken();
+    if (tok) h["Authorization"] = "Bearer " + tok;
+    return h;
+  }
+  function promptForAccessTokenOnce() {
+    var entered = window.prompt("Enter Mark3t Access Token:") || "";
+    var clean = entered.trim();
+    if (clean) setAccessToken(clean);
+    return clean;
   }
 
   var state = {
@@ -228,10 +255,12 @@
   var emptyDetail = document.getElementById("empty-detail");
   var cfgPop = document.getElementById("cfg-pop");
   var backendInput = document.getElementById("backend-url-input");
+  var tokenInput = document.getElementById("access-token-input");
 
   tickerInput.value = state.ticker;
   tfSelect.value = state.tf;
   backendInput.value = state.customUrl;
+  if (tokenInput) tokenInput.value = getAccessToken();
 
   function setStatus(cls, text, meta) {
     statusPill.className = "status-pill " + cls;
@@ -239,13 +268,15 @@
     snapMeta.textContent = meta || "";
   }
 
+  var DEFAULT_WATCHLIST = ["NVDA", "TSLA", "AMD", "META", "PLTR", "COIN", "AMZN", "UUUU", "ANT", "SPY", "QQQ", "IWM", "DIA"];
+
   function populateTickerSelect() {
     var seen = {};
     var opts = [];
-    (state.manifest.items || []).forEach(function (it) {
-      if (!seen[it.ticker]) {
-        seen[it.ticker] = it;
-        opts.push(it.ticker);
+    DEFAULT_WATCHLIST.forEach(function (sym) {
+      if (!seen[sym]) {
+        seen[sym] = true;
+        opts.push(sym);
       }
     });
     if (!seen[state.ticker]) opts.unshift(state.ticker);
@@ -260,15 +291,11 @@
   }
 
   async function loadMetadata() {
-    var mReq = fetch("./snapshots/manifest.json?ts=" + Date.now(), { cache: "no-store" })
-      .then(function (r) { return r.ok ? r.json() : { items: [] }; })
-      .catch(function () { return { items: [] }; });
     var lReq = fetch("./snapshots/live_endpoint.json?ts=" + Date.now(), { cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : {}; })
       .catch(function () { return {}; });
-    var res = await Promise.all([mReq, lReq]);
-    state.manifest = res[0] || { items: [] };
-    state.tunnelUrl = String((res[1] && res[1].live_url) || "").replace(/\/+$/, "");
+    var ep = await lReq;
+    state.tunnelUrl = String((ep && ep.live_url) || "").replace(/\/+$/, "");
     populateTickerSelect();
   }
 
@@ -340,53 +367,50 @@
     return null;
   }
 
-  function findOfflineItem(sym, tf) {
-    var items = state.manifest.items || [];
-    return items.find(function (it) { return it.ticker === sym && it.timeframe === tf; })
-      || items.find(function (it) { return it.ticker === sym; })
-      || items.find(function (it) { return it.ticker === "NVDA"; })
-      || items[0]
-      || null;
-  }
-
-  function loadOfflineSnapshot(sym, tf) {
-    state.mode = "offline";
-    var item = findOfflineItem(sym, tf);
-    if (item && item.file_html) {
-      emptyState.classList.remove("open");
-      state.ticker = item.ticker;
-      state.tf = item.timeframe || "weekly";
-      tickerInput.value = state.ticker;
-      tfSelect.value = state.tf;
-      populateTickerSelect();
-      setStatus(
-        "offline",
-        "OFFLINE \u2022 " + (item.snapshot_slot || "SNAPSHOT"),
-        item.ticker + " (" + (item.session_date || "") + " \u2022 " + (item.fetched_at || "") + ")"
-      );
-      frame.removeAttribute("srcdoc");
-      frame.src = "./" + item.file_html + "?ts=" + encodeURIComponent(item.fetched_at || "");
+  function showLockedOrOfflineState(isAuthError) {
+    state.mode = isAuthError ? "locked" : "offline";
+    frame.removeAttribute("srcdoc");
+    frame.removeAttribute("src");
+    if (isAuthError) {
+      setStatus("error", "LOCKED \u2022 401 UNAUTHORIZED", "Valid access token required");
+      emptyDetail.textContent = "Enter your MARKET_CONTEXT_TOKEN via Server \u2192 Access Token (or click Retry Live for the prompt).";
+      cfgPop.classList.add("open");
     } else {
-      frame.removeAttribute("srcdoc");
-      frame.removeAttribute("src");
-      setStatus("error", "OFFLINE \u2022 NO SNAPSHOT", "No cached snapshot available");
-      emptyDetail.textContent = "Start market_context.py on your laptop to stream live or export snapshots.";
-      emptyState.classList.add("open");
+      setStatus("error", "OFFLINE \u2022 TUNNEL UNREACHABLE", "Live server offline");
+      emptyDetail.textContent = "Start market_context.py on your laptop to connect live. Public snapshots are disabled.";
     }
+    emptyState.classList.add("open");
   }
 
   async function fetchLivePath(pathAndQuery) {
     if (!state.backendUrl) {
-      loadOfflineSnapshot(state.ticker, state.tf);
+      showLockedOrOfflineState(false);
       return;
     }
     setStatus("live", "LIVE \u2022 LOADING...", state.backendUrl);
+    var isAuthErr = false;
     try {
       var res = await fetch(state.backendUrl + pathAndQuery, {
         mode: "cors",
         cache: "no-store",
-        redirect: "follow"
+        redirect: "follow",
+        headers: buildAuthHeaders()
       });
+      if (res.status === 401) {
+        var enteredTok = promptForAccessTokenOnce();
+        if (enteredTok) {
+          res = await fetch(state.backendUrl + pathAndQuery, {
+            mode: "cors",
+            cache: "no-store",
+            redirect: "follow",
+            headers: buildAuthHeaders()
+          });
+        }
+      }
+      if (res.status === 401) {
+        isAuthErr = true;
+        throw new Error("HTTP 401");
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       var htmlText = await res.text();
       if (htmlText.indexOf("Mark3t") === -1 && htmlText.indexOf("Market Intelligence Terminal") === -1) {
@@ -417,8 +441,8 @@
       frame.removeAttribute("src");
       frame.srcdoc = htmlText;
     } catch (_) {
-      state.backendUrl = "";
-      loadOfflineSnapshot(state.ticker, state.tf);
+      if (!isAuthErr) state.backendUrl = "";
+      showLockedOrOfflineState(isAuthErr);
     }
   }
 
@@ -453,7 +477,7 @@
           if (state.mode === "live") {
             fetchLivePath(targetHref);
           } else {
-            loadOfflineSnapshot(state.ticker, state.tf);
+            showLockedOrOfflineState(false);
           }
         }
       });
@@ -474,7 +498,7 @@
           if (state.mode === "live") {
             fetchLivePath(act + "?" + qs);
           } else {
-            loadOfflineSnapshot(state.ticker, state.tf);
+            showLockedOrOfflineState(false);
           }
         }
       });
@@ -506,7 +530,7 @@
       await fetchLivePath(targetPath);
       return;
     }
-    loadOfflineSnapshot(state.ticker, state.tf);
+    showLockedOrOfflineState(false);
   }
 
   tickerSelect.addEventListener("change", function () {
@@ -550,6 +574,7 @@
     } else {
       localStorage.removeItem("mc_backend_url");
     }
+    if (tokenInput) setAccessToken(tokenInput.value);
     cfgPop.classList.remove("open");
     renderTarget(false);
   });
